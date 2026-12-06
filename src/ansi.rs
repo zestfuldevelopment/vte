@@ -286,10 +286,42 @@ pub struct Processor<T: Timeout> {
     parser: crate::Parser,
 }
 
+/// State that survives between complete input sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct GroundState {
+    /// The last character received by the repeat operation (CSI Ps b).
+    preceding_char: Option<char>,
+}
+
 impl<T: Timeout> Processor<T> {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Capture state only at a complete sequence boundary.
+    ///
+    /// A partial UTF-8 character or an active synchronized update can span
+    /// calls to [`Self::advance`]. The caller should keep advancing the old
+    /// processor until the boundary is ready.
+    pub fn ground_state(&self) -> Option<GroundState> {
+        if self.parser.state != crate::State::Ground
+            || self.parser.partial_utf8_len != 0
+            || self.state.sync_state.timeout.pending_timeout()
+            || !self.state.sync_state.buffer.is_empty()
+        {
+            return None;
+        }
+
+        Some(GroundState { preceding_char: self.state.preceding_char })
+    }
+
+    /// Resume parsing after a captured sequence boundary.
+    pub fn from_ground_state(state: GroundState) -> Self {
+        let mut processor = Self::new();
+        processor.state.preceding_char = state.preceding_char;
+        processor
     }
 
     /// Synchronized update timeout.
@@ -849,6 +881,7 @@ pub enum KeyboardModesApplyBehavior {
 
 /// Terminal cursor configuration.
 #[derive(Default, Debug, Eq, PartialEq, Copy, Clone, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct CursorStyle {
     pub shape: CursorShape,
     pub blinking: bool,
@@ -856,6 +889,7 @@ pub struct CursorStyle {
 
 /// Terminal cursor shape.
 #[derive(Debug, Default, Eq, PartialEq, Copy, Clone, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum CursorShape {
     /// Cursor is a block like `▒`.
     #[default]
@@ -1223,6 +1257,7 @@ pub enum Attr {
 
 /// Identifiers which can be assigned to a graphic character set.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum CharsetIndex {
     /// Default set, is designated as ASCII at startup.
     #[default]
@@ -1234,6 +1269,7 @@ pub enum CharsetIndex {
 
 /// Standard or common character sets which can be designated as G0-G3.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum StandardCharset {
     #[default]
     Ascii,
@@ -2143,6 +2179,46 @@ mod tests {
                 reset_colors: Vec::new(),
             }
         }
+    }
+
+    #[test]
+    fn ground_state_waits_for_escape_utf8_and_synchronized_output() {
+        let mut processor = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+        processor.advance(&mut handler, b"\x1b[");
+        assert!(processor.ground_state().is_none());
+        processor.advance(&mut handler, b"5n");
+        assert!(processor.ground_state().is_some());
+
+        processor.advance(&mut handler, b"\xc3");
+        assert!(processor.ground_state().is_none());
+        processor.advance(&mut handler, b"\xa9");
+        assert!(processor.ground_state().is_some());
+
+        processor.advance(&mut handler, b"\x1b[?2026htext");
+        assert!(processor.ground_state().is_none());
+        processor.stop_sync(&mut handler);
+        assert!(processor.ground_state().is_some());
+    }
+
+    #[test]
+    fn ground_state_preserves_the_character_for_repeat() {
+        #[derive(Default)]
+        struct Text(String);
+
+        impl Handler for Text {
+            fn input(&mut self, c: char) {
+                self.0.push(c);
+            }
+        }
+
+        let mut old = Processor::<TestSyncHandler>::new();
+        old.advance(&mut Text::default(), "é".as_bytes());
+
+        let mut new = Processor::<TestSyncHandler>::from_ground_state(old.ground_state().unwrap());
+        let mut output = Text::default();
+        new.advance(&mut output, b"\x1b[3b");
+        assert_eq!(output.0, "ééé");
     }
 
     #[test]
