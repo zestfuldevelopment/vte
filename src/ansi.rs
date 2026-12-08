@@ -247,7 +247,16 @@ struct ProcessorState<T: Timeout> {
 
     /// State for synchronized terminal updates.
     sync_state: SyncState<T>,
+
+    /// The payload of a DECRQSS request (`DCS $ q Pt ST`) being read, from its
+    /// hook to its unhook. `None` outside one, which includes every other DCS.
+    status_request: Option<Vec<u8>>,
 }
+
+/// The longest DECRQSS payload kept. Every setting a terminal reports is a
+/// byte or two (`m`, ` q`, `"p`, `r`); anything past this is not a request
+/// any program makes, and is dropped rather than truncated.
+const MAX_STATUS_REQUEST: usize = 64;
 
 #[derive(Debug)]
 struct SyncState<T: Timeout> {
@@ -547,6 +556,18 @@ pub trait Handler {
     /// 777 -- is a match arm here rather than a second parser in the embedder's
     /// PTY read path.
     fn osc_unhandled(&mut self, _params: &[&[u8]]) {}
+
+    /// DECRQSS, `DCS $ q Pt ST`: the program asks which value a setting has.
+    /// `setting` is `Pt`, such as `m` for the current SGR attributes or ` q`
+    /// for the cursor style.
+    ///
+    /// **zestful addition to upstream vte**, which drops every DCS. The reply
+    /// is the embedder's: `DCS 1 $ r <value> ST` for a setting it reports and
+    /// `DCS 0 $ r ST` for one it does not. Neovim's undercurl detection is the
+    /// reason this exists: it sets `CSI 4:3 m`, asks `DCS $ q m ST`, and turns
+    /// on styled underlines only if the reply carries `4:3`. A payload longer
+    /// than 64 bytes never arrives here.
+    fn request_status_string(&mut self, _setting: &[u8]) {}
 
     /// OSC to set window title.
     fn set_title(&mut self, _: Option<String>) {}
@@ -1380,6 +1401,16 @@ where
 
     #[inline]
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        // **zestful addition.** DECRQSS is the one DCS read here; every other
+        // is dropped, as upstream drops them all.
+        // The parser records one default parameter before every DCS, so
+        // `DCS $ q` arrives with params `[[0]]`; `DCS 1 $ q` is not DECRQSS.
+        let no_params = params.iter().all(|p| p.iter().all(|&v| v == 0)) && params.len() <= 1;
+        if !ignore && no_params && intermediates == b"$" && action == 'q' {
+            self.state.status_request = Some(Vec::new());
+            return;
+        }
+        self.state.status_request = None;
         debug!(
             "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
             params, intermediates, ignore, action
@@ -1388,12 +1419,20 @@ where
 
     #[inline]
     fn put(&mut self, byte: u8) {
-        debug!("[unhandled put] byte={:?}", byte);
+        match &mut self.state.status_request {
+            Some(payload) if payload.len() < MAX_STATUS_REQUEST => payload.push(byte),
+            // Past the cap: forget it, so unhook has nothing to dispatch.
+            Some(_) => self.state.status_request = None,
+            None => debug!("[unhandled put] byte={:?}", byte),
+        }
     }
 
     #[inline]
     fn unhook(&mut self) {
-        debug!("[unhandled unhook]");
+        match self.state.status_request.take() {
+            Some(setting) => self.handler.request_status_string(&setting),
+            None => debug!("[unhandled unhook]"),
+        }
     }
 
     /// **zestful addition.** Forward an APC payload to the handler.
@@ -2597,9 +2636,14 @@ mod tests {
         text_area_pixel_requests: usize,
         device_status: Vec<usize>,
         private_device_status: Vec<usize>,
+        status_requests: Vec<Vec<u8>>,
     }
 
     impl Handler for PassthroughHandler {
+        fn request_status_string(&mut self, setting: &[u8]) {
+            self.status_requests.push(setting.to_vec());
+        }
+
         fn device_status(&mut self, n: usize) {
             self.device_status.push(n);
         }
@@ -2696,6 +2740,34 @@ mod tests {
 
     /// APC reaches `Handler`, not just `Perform` -- this is the seam
     /// `alacritty_terminal`'s `Term` will implement.
+    /// Neovim's undercurl probe, byte for byte: set a curly underline, then
+    /// ask for the SGR state. The setting reaches the handler as `m`.
+    #[test]
+    fn decrqss_reaches_the_ansi_handler() {
+        let h = drive(b"\x1b[0m\x1b[4:3m\x1bP$qm\x1b\\");
+        assert_eq!(h.status_requests, vec![b"m".to_vec()]);
+
+        let h = drive(b"\x1bP$q q\x1b\\");
+        assert_eq!(
+            h.status_requests,
+            vec![b" q".to_vec()],
+            "the cursor-style request keeps its space"
+        );
+    }
+
+    /// Only `DCS $ q` is read. A DCS with parameters (`DCS 1 $ q`), another
+    /// final (sixel's `q` without `$`), or a payload past the cap delivers
+    /// nothing, and a later request still arrives whole.
+    #[test]
+    fn other_dcs_and_overlong_requests_are_not_status_requests() {
+        let mut input = b"\x1bP1$qm\x1b\\\x1bP0;0;0q#0~~\x1b\\".to_vec();
+        input.extend_from_slice(b"\x1bP$q");
+        input.extend(std::iter::repeat(b'm').take(MAX_STATUS_REQUEST + 1));
+        input.extend_from_slice(b"\x1b\\\x1bP$qr\x1b\\");
+        let h = drive(&input);
+        assert_eq!(h.status_requests, vec![b"r".to_vec()]);
+    }
+
     #[test]
     fn apc_reaches_the_ansi_handler() {
         let h = drive(b"\x1b_Gf=100,a=T;BASE64DATA\x1b\\");
